@@ -11,17 +11,12 @@ echo "Zoomマイク監視ツール ビルドスクリプト"
 echo "======================================"
 echo ""
 
-# py2appがインストールされているかチェック
-if ! python3 -c "import py2app" 2>/dev/null; then
-    echo "📦 py2appをインストールしています..."
-    pip3 install py2app
-    echo ""
-fi
-
-# PyObjCがインストールされているかチェック
-if ! python3 -c "import objc" 2>/dev/null; then
-    echo "📦 PyObjCをインストールしています..."
-    pip3 install pyobjc-framework-Cocoa pyobjc-framework-ScriptingBridge
+# system python が PEP 668 で外部管理のため、ビルドは同梱 venv で行う
+PY=".venv-build/bin/python3"
+if [ ! -x "$PY" ]; then
+    echo "📦 ビルド用 venv を作成しています..."
+    python3 -m venv .venv-build
+    .venv-build/bin/pip install py2app pyobjc-framework-Cocoa pyobjc-framework-ScriptingBridge
     echo ""
 fi
 
@@ -51,8 +46,8 @@ OPTIONS = {
         'CFBundleName': 'ZoomMuteMonitor',
         'CFBundleDisplayName': 'ZoomMuteMonitor',
         'CFBundleIdentifier': 'com.zoommutemonitor.app',
-        'CFBundleVersion': '1.0.1',
-        'CFBundleShortVersionString': '1.0.1',
+        'CFBundleVersion': '1.1.0',
+        'CFBundleShortVersionString': '1.1.0',
         'LSUIElement': True,  # Dockに表示しない
         'NSHighResolutionCapable': True,
         'NSAppleEventsUsageDescription': 'ZoomMuteMonitorはZoomのミュート状態を監視するために、System Eventsへのアクセスが必要です。',
@@ -89,7 +84,7 @@ echo ""
 
 # .appをビルド
 echo "🔨 .appをビルド中..."
-python3 setup.py py2app
+"$PY" setup.py py2app
 echo ""
 
 # 自己署名証明書を確認・作成

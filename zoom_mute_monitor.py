@@ -23,9 +23,14 @@ from Cocoa import (
     NSLeftMouseDown, NSLeftMouseDragged, NSRightMouseDown, NSLeftMouseUp
 )
 import subprocess
+import atexit
+import glob
+import importlib.util
+import signal
 
 
 CONFIG_FILE = os.path.expanduser("~/Library/Application Support/ZoomMuteMonitor/config.json")
+PLUGIN_DIR = os.path.expanduser("~/Library/Application Support/ZoomMuteMonitor/plugins")
 
 # .appバンドル内でもリソースを見つけられるようにする
 if getattr(sys, 'frozen', False):
@@ -47,6 +52,8 @@ class Config:
         self.icon_size = 100
         self.muted_keyword = "オーディオのミュート解除"
         self.unmuted_keyword = "オーディオのミュート"
+        self.video_on_keyword = "ビデオをオフにする"    # メニューにあれば = 映っている
+        self.video_off_keyword = "ビデオをオンにする"   # メニューにあれば = 映っていない
         self.check_interval = 200  # ミリ秒
         self.opacity = 50  # 透過度（10〜100%）
         self.click_through = False  # クリック透過
@@ -64,6 +71,8 @@ class Config:
                     self.icon_size = data.get('icon_size', 100)
                     self.muted_keyword = data.get('muted_keyword', "オーディオのミュート解除")
                     self.unmuted_keyword = data.get('unmuted_keyword', "オーディオのミュート")
+                    self.video_on_keyword = data.get('video_on_keyword', self.video_on_keyword)
+                    self.video_off_keyword = data.get('video_off_keyword', self.video_off_keyword)
                     self.check_interval = data.get('check_interval', 200)
                     self.opacity = data.get('opacity', 50)
                     self.click_through = data.get('click_through', False)
@@ -82,6 +91,8 @@ class Config:
                     'icon_size': self.icon_size,
                     'muted_keyword': self.muted_keyword,
                     'unmuted_keyword': self.unmuted_keyword,
+                    'video_on_keyword': self.video_on_keyword,
+                    'video_off_keyword': self.video_off_keyword,
                     'check_interval': self.check_interval,
                     'opacity': self.opacity,
                     'click_through': self.click_through,
@@ -89,6 +100,61 @@ class Config:
                 }, f, indent=2)
         except Exception as e:
             print(f"Failed to save config: {e}")
+
+
+class PluginManager:
+    """出力プラグインの読み込みと状態配信。
+
+    プラグイン規約: PLUGIN_DIR の *.py に create_plugin() を定義する。
+    返すオブジェクトは以下の任意メソッド・属性を持つ。
+      name             表示名（省略時はファイル名）
+      start(ctx)       起動時。ctx = {"config_dir": 設定ディレクトリ}
+      on_state(state)  毎ポーリング。state = {"mic_muted": bool|None, "video_on": bool|None}
+      stop()           終了時（復元処理など）
+    プラグインの例外は本体に波及させず、名前ごとに直近エラーとして記録する。
+    """
+
+    def __init__(self):
+        self.plugins = []   # (表示名, インスタンス)
+        self.errors = {}    # 表示名 -> 直近のエラー文字列
+
+    def load(self):
+        try:
+            os.makedirs(PLUGIN_DIR, exist_ok=True)
+        except Exception as e:
+            print(f"プラグインディレクトリの作成に失敗: {e}")
+            return
+        for path in sorted(glob.glob(os.path.join(PLUGIN_DIR, "*.py"))):
+            name = os.path.splitext(os.path.basename(path))[0]
+            try:
+                spec = importlib.util.spec_from_file_location(f"zmm_plugin_{name}", path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                instance = module.create_plugin()
+                display = getattr(instance, "name", name)
+                if hasattr(instance, "start"):
+                    instance.start({"config_dir": os.path.dirname(CONFIG_FILE)})
+                self.plugins.append((display, instance))
+            except Exception as e:
+                self.errors[name] = f"{type(e).__name__}: {e}"
+                print(f"プラグイン {name} の読み込みに失敗: {e}")
+
+    def dispatch(self, state):
+        for display, instance in self.plugins:
+            if not hasattr(instance, "on_state"):
+                continue
+            try:
+                instance.on_state(state)
+            except Exception as e:
+                self.errors[display] = f"{type(e).__name__}: {e}"
+
+    def stop(self):
+        for display, instance in self.plugins:
+            if hasattr(instance, "stop"):
+                try:
+                    instance.stop()
+                except Exception:
+                    pass
 
 
 class MuteStatusView(NSView):
@@ -306,7 +372,7 @@ class MuteStatusView(NSView):
 
         # バージョン表示
         version_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "ver 1.0.1",
+            "ver 1.1.0",
             None,
             ""
         )
@@ -346,6 +412,7 @@ class ZoomMuteMonitor(NSObject):
         self.config = Config()
         self.last_error = None  # 最後のエラー情報を保存
         self.status_item = None  # メニューバーアイテム
+        self.plugin_manager = PluginManager()  # 出力プラグイン
 
         return self
 
@@ -392,11 +459,11 @@ class ZoomMuteMonitor(NSObject):
         self.window.setContentView_(self.view)
         self.window.makeKeyAndOrderFront_(None)
 
-    def checkMuteStatus(self):
-        """AppleScriptでZoomのミュート状態をチェック"""
-        script = f'''
+    def fetchMeetingItems(self):
+        """AppleScriptでZoomの「ミーティング」メニュー項目名を "|" 区切りで取得する。
+        未起動は "not_running"、メニュー取得失敗は "error:..." を返す"""
+        script = '''
 tell application "System Events"
-    set zoomProcName to missing value
     if (exists process "zoom.us") then
         set zoomProcName to "zoom.us"
     else if (exists process "Zoom") then
@@ -404,92 +471,80 @@ tell application "System Events"
     else
         return "not_running"
     end if
-
     tell process zoomProcName
         try
-            set mb to menu bar 1
-            tell menu bar item "ミーティング" of mb
-                set meetingMenuItems to name of menu items of menu 1
-                set mutedKeyword to "{self.config.muted_keyword}"
-                set unmutedKeyword to "{self.config.unmuted_keyword}"
-
-                -- まずミュート状態をチェック（早期リターン）
-                repeat with meetingItem in meetingMenuItems
-                    if (meetingItem as text) is equal to mutedKeyword then
-                        return "muted"
-                    end if
-                end repeat
-
-                -- 次にミュート解除状態をチェック（早期リターン）
-                repeat with meetingItem in meetingMenuItems
-                    if (meetingItem as text) is equal to unmutedKeyword then
-                        return "unmuted"
-                    end if
-                end repeat
-
-                -- どちらも見つからなかった場合（デバッグ情報）
-                set itemList to ""
-                repeat with menuItem in meetingMenuItems
-                    set itemList to itemList & (menuItem as text) & "|"
-                end repeat
-                return "unknown:" & itemList
-            end tell
+            set itemList to ""
+            set itemNames to name of menu items of menu 1 of menu bar item "ミーティング" of menu bar 1
+            repeat with mi in itemNames
+                set miVal to contents of mi
+                if miVal is not missing value then
+                    set itemList to itemList & (miVal as text) & "|"
+                end if
+            end repeat
+            return "items:" & itemList
         on error errMsg
             -- メニューアクセスエラー（ミーティング外など）
             return "error:" & errMsg
         end try
     end tell
 end tell
-return "unknown"
 '''
-
         try:
             # NSAppleScriptを使用（.appから実行する場合、アプリ自体に権限が付与される）
             applescript = NSAppleScript.alloc().initWithSource_(script)
             result, error = applescript.executeAndReturnError_(None)
-
             if error:
-                # AppleScriptエラー
                 error_msg = error.get('NSAppleScriptErrorMessage', str(error))
                 self.last_error = f"AppleScriptエラー:\n{error_msg}\n\nアクセシビリティ権限を確認してください"
                 return None
-
-            status = str(result.stringValue()) if result else "unknown"
-
-            if status == "muted":
-                self.last_error = None
-                return True
-            elif status == "unmuted":
-                self.last_error = None
-                return False
-            else:
-                # エラー情報を記録（詳細版）
-                if status == "not_running":
-                    self.last_error = "Zoomが起動していません"
-                elif status.startswith("unknown:"):
-                    # デバッグ情報付きのunknown
-                    menu_items = status[8:]  # "unknown:" の後の部分
-                    error_details = f"キーワードが見つかりません\n\nミュートキーワード: {self.config.muted_keyword}\nミュート解除キーワード: {self.config.unmuted_keyword}\n\n画面上部ステータスバーのZoomアイコンを押した時に表示される項目を確認してください\n\n【実際のメニュー項目】\n"
-                    for item in menu_items.split('|'):
-                        if item:
-                            error_details += f"- {item}\n"
-                    self.last_error = error_details
-                elif status.startswith("error:"):
-                    # AppleScriptエラー
-                    error_msg = status[6:]
-                    self.last_error = f"AppleScriptエラー:\n{error_msg}\n\nアクセシビリティ権限を確認してください"
-                elif status == "unknown":
-                    self.last_error = f"キーワードが見つかりません\n\nミュートキーワード: {self.config.muted_keyword}\nミュート解除キーワード: {self.config.unmuted_keyword}\n\n画面上部ステータスバーのZoomアイコンを押した時に表示される項目を確認してください"
-                else:
-                    self.last_error = f"不明なステータス: {status}"
-                return None
+            return str(result.stringValue()) if result else None
         except Exception as e:
             self.last_error = f"予期しないエラー:\n{type(e).__name__}: {str(e)}"
             return None
 
+    def checkZoomStatus(self):
+        """マイクとビデオの状態を返す。
+        戻り値: (mic_muted, video_on) — それぞれ True/False/None(不明)"""
+        raw = self.fetchMeetingItems()
+        if raw is None:
+            return None, None
+        if raw == "not_running":
+            self.last_error = "Zoomが起動していません"
+            return None, None
+        if raw.startswith("error:"):
+            self.last_error = f"AppleScriptエラー:\n{raw[6:]}\n\nアクセシビリティ権限を確認してください"
+            return None, None
+
+        items = raw[6:].split("|") if raw.startswith("items:") else []
+
+        # マイク: 「ミュート解除」項目があれば今はミュート中
+        if self.config.muted_keyword in items:
+            mic_muted = True
+            self.last_error = None
+        elif self.config.unmuted_keyword in items:
+            mic_muted = False
+            self.last_error = None
+        else:
+            mic_muted = None
+            error_details = f"キーワードが見つかりません\n\nミュートキーワード: {self.config.muted_keyword}\nミュート解除キーワード: {self.config.unmuted_keyword}\n\n画面上部ステータスバーのZoomアイコンを押した時に表示される項目を確認してください\n\n【実際のメニュー項目】\n"
+            for item in items:
+                if item:
+                    error_details += f"- {item}\n"
+            self.last_error = error_details
+
+        # ビデオ: 「ビデオをオフにする」項目があれば今は映っている
+        if self.config.video_on_keyword in items:
+            video_on = True
+        elif self.config.video_off_keyword in items:
+            video_on = False
+        else:
+            video_on = None
+
+        return mic_muted, video_on
+
     def updateStatus_(self, timer):
         """定期的に呼ばれてステータスを更新"""
-        is_muted = self.checkMuteStatus()
+        is_muted, video_on = self.checkZoomStatus()
         self.view.updateStatus_(is_muted)
         self.updateStatusBarIcon_(is_muted)  # メニューバーアイコンも更新
 
@@ -499,6 +554,9 @@ return "unknown"
                 self.window.orderOut_(None)
             else:
                 self.window.orderFront_(None)
+
+        # プラグインへ状態を配信（毎ポーリング。変化検出はプラグイン側の責務）
+        self.plugin_manager.dispatch({"mic_muted": is_muted, "video_on": video_on})
 
     def setIconSize_(self, sender):
         """アイコンサイズを変更"""
@@ -863,6 +921,38 @@ end tell
 
         menu.addItem_(NSMenuItem.separatorItem())
 
+        # プラグイン一覧
+        plugin_menu = NSMenu.alloc().init()
+        if not self.plugin_manager.plugins and not self.plugin_manager.errors:
+            empty_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                "（プラグインなし）", None, "")
+            empty_item.setEnabled_(False)
+            plugin_menu.addItem_(empty_item)
+        for display, _ in self.plugin_manager.plugins:
+            err = self.plugin_manager.errors.get(display)
+            label = f"{display}" + (f" ⚠ {err}" if err else " ✓")
+            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(label, None, "")
+            item.setEnabled_(False)
+            plugin_menu.addItem_(item)
+        for name, err in self.plugin_manager.errors.items():
+            if any(name == d for d, _ in self.plugin_manager.plugins):
+                continue  # 読み込み済みのエラーは上で表示済み
+            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                f"{name} ⚠ 読み込み失敗", None, "")
+            item.setEnabled_(False)
+            plugin_menu.addItem_(item)
+        plugin_menu.addItem_(NSMenuItem.separatorItem())
+        open_plugin_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "プラグインフォルダを開く", "openPluginFolder:", "")
+        open_plugin_item.setTarget_(self)
+        plugin_menu.addItem_(open_plugin_item)
+
+        plugin_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("プラグイン", None, "")
+        plugin_root.setSubmenu_(plugin_menu)
+        menu.addItem_(plugin_root)
+
+        menu.addItem_(NSMenuItem.separatorItem())
+
         # ログイン時に自動起動
         is_login_item = self.isLoginItem()
         login_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
@@ -877,7 +967,7 @@ end tell
 
         # バージョン表示
         version_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "ver 1.0.1",
+            "ver 1.1.0",
             None,
             ""
         )
@@ -896,6 +986,11 @@ end tell
         menu.addItem_(quit_item)
 
         self.status_item.setMenu_(menu)
+
+    def openPluginFolder_(self, sender):
+        """プラグインフォルダをFinderで開く"""
+        os.makedirs(PLUGIN_DIR, exist_ok=True)
+        subprocess.run(['open', PLUGIN_DIR])
 
     def updateStatusBarIcon_(self, is_muted):
         """メニューバーアイコンを更新"""
@@ -920,6 +1015,20 @@ end tell
 
     def startMonitoring(self):
         """監視を開始"""
+        self.plugin_manager.load()
+        atexit.register(self.plugin_manager.stop)
+        # SIGTERM/SIGINT でもプラグインの復元処理を通す。
+        # NSRunLoop 内では sys.exit(SystemExit) が PyObjC のコールバック境界で
+        # 握り潰されるため、明示的に stop してから os._exit で終える
+        def cleanup_and_exit(*_):
+            try:
+                self.plugin_manager.stop()
+            except Exception:
+                pass
+            os._exit(0)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, cleanup_and_exit)
+
         self.setupStatusBar()  # メニューバーアイテムを設定
         self.setupWindow()
 
