@@ -24,13 +24,18 @@ from Cocoa import (
 )
 import subprocess
 import atexit
-import glob
-import importlib.util
 import signal
 
 
 CONFIG_FILE = os.path.expanduser("~/Library/Application Support/ZoomMuteMonitor/config.json")
-PLUGIN_DIR = os.path.expanduser("~/Library/Application Support/ZoomMuteMonitor/plugins")
+
+# 状態配信（NSDistributedNotificationCenter）
+# 他アプリはこの通知を購読して mic/video の状態を受け取る。
+#   STATE_NOTIFICATION: 毎ポーリング送信。userInfo = {"mic": "muted"|"live"|"unknown",
+#                                                     "video": "on"|"off"|"unknown"}
+#   STOPPED_NOTIFICATION: 本体終了時に送信。受け手は表示の後始末をする
+STATE_NOTIFICATION = "com.zoommutemonitor.state"
+STOPPED_NOTIFICATION = "com.zoommutemonitor.stopped"
 
 # .appバンドル内でもリソースを見つけられるようにする
 if getattr(sys, 'frozen', False):
@@ -102,59 +107,30 @@ class Config:
             print(f"Failed to save config: {e}")
 
 
-class PluginManager:
-    """出力プラグインの読み込みと状態配信。
-
-    プラグイン規約: PLUGIN_DIR の *.py に create_plugin() を定義する。
-    返すオブジェクトは以下の任意メソッド・属性を持つ。
-      name             表示名（省略時はファイル名）
-      start(ctx)       起動時。ctx = {"config_dir": 設定ディレクトリ}
-      on_state(state)  毎ポーリング。state = {"mic_muted": bool|None, "video_on": bool|None}
-      stop()           終了時（復元処理など）
-    プラグインの例外は本体に波及させず、名前ごとに直近エラーとして記録する。
-    """
+class StateBroadcaster:
+    """状態を NSDistributedNotificationCenter で他アプリへ配信する"""
 
     def __init__(self):
-        self.plugins = []   # (表示名, インスタンス)
-        self.errors = {}    # 表示名 -> 直近のエラー文字列
+        from Foundation import NSDistributedNotificationCenter
+        self.center = NSDistributedNotificationCenter.defaultCenter()
 
-    def load(self):
-        try:
-            os.makedirs(PLUGIN_DIR, exist_ok=True)
-        except Exception as e:
-            print(f"プラグインディレクトリの作成に失敗: {e}")
-            return
-        for path in sorted(glob.glob(os.path.join(PLUGIN_DIR, "*.py"))):
-            name = os.path.splitext(os.path.basename(path))[0]
-            try:
-                spec = importlib.util.spec_from_file_location(f"zmm_plugin_{name}", path)
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-                instance = module.create_plugin()
-                display = getattr(instance, "name", name)
-                if hasattr(instance, "start"):
-                    instance.start({"config_dir": os.path.dirname(CONFIG_FILE)})
-                self.plugins.append((display, instance))
-            except Exception as e:
-                self.errors[name] = f"{type(e).__name__}: {e}"
-                print(f"プラグイン {name} の読み込みに失敗: {e}")
+    @staticmethod
+    def _label(value, true_label, false_label):
+        if value is None:
+            return "unknown"
+        return true_label if value else false_label
 
-    def dispatch(self, state):
-        for display, instance in self.plugins:
-            if not hasattr(instance, "on_state"):
-                continue
-            try:
-                instance.on_state(state)
-            except Exception as e:
-                self.errors[display] = f"{type(e).__name__}: {e}"
+    def post_state(self, mic_muted, video_on):
+        info = {
+            "mic": self._label(mic_muted, "muted", "live"),
+            "video": self._label(video_on, "on", "off"),
+        }
+        self.center.postNotificationName_object_userInfo_deliverImmediately_(
+            STATE_NOTIFICATION, None, info, True)
 
-    def stop(self):
-        for display, instance in self.plugins:
-            if hasattr(instance, "stop"):
-                try:
-                    instance.stop()
-                except Exception:
-                    pass
+    def post_stopped(self):
+        self.center.postNotificationName_object_userInfo_deliverImmediately_(
+            STOPPED_NOTIFICATION, None, None, True)
 
 
 class MuteStatusView(NSView):
@@ -372,7 +348,7 @@ class MuteStatusView(NSView):
 
         # バージョン表示
         version_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "ver 1.1.0",
+            "ver 1.2.0",
             None,
             ""
         )
@@ -412,7 +388,7 @@ class ZoomMuteMonitor(NSObject):
         self.config = Config()
         self.last_error = None  # 最後のエラー情報を保存
         self.status_item = None  # メニューバーアイテム
-        self.plugin_manager = PluginManager()  # 出力プラグイン
+        self.broadcaster = StateBroadcaster()  # 状態配信
 
         return self
 
@@ -555,8 +531,8 @@ end tell
             else:
                 self.window.orderFront_(None)
 
-        # プラグインへ状態を配信（毎ポーリング。変化検出はプラグイン側の責務）
-        self.plugin_manager.dispatch({"mic_muted": is_muted, "video_on": video_on})
+        # 外部アプリへ状態を配信（毎ポーリング。変化検出は受け手側の責務）
+        self.broadcaster.post_state(is_muted, video_on)
 
     def setIconSize_(self, sender):
         """アイコンサイズを変更"""
@@ -921,38 +897,6 @@ end tell
 
         menu.addItem_(NSMenuItem.separatorItem())
 
-        # プラグイン一覧
-        plugin_menu = NSMenu.alloc().init()
-        if not self.plugin_manager.plugins and not self.plugin_manager.errors:
-            empty_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "（プラグインなし）", None, "")
-            empty_item.setEnabled_(False)
-            plugin_menu.addItem_(empty_item)
-        for display, _ in self.plugin_manager.plugins:
-            err = self.plugin_manager.errors.get(display)
-            label = f"{display}" + (f" ⚠ {err}" if err else " ✓")
-            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(label, None, "")
-            item.setEnabled_(False)
-            plugin_menu.addItem_(item)
-        for name, err in self.plugin_manager.errors.items():
-            if any(name == d for d, _ in self.plugin_manager.plugins):
-                continue  # 読み込み済みのエラーは上で表示済み
-            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                f"{name} ⚠ 読み込み失敗", None, "")
-            item.setEnabled_(False)
-            plugin_menu.addItem_(item)
-        plugin_menu.addItem_(NSMenuItem.separatorItem())
-        open_plugin_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "プラグインフォルダを開く", "openPluginFolder:", "")
-        open_plugin_item.setTarget_(self)
-        plugin_menu.addItem_(open_plugin_item)
-
-        plugin_root = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("プラグイン", None, "")
-        plugin_root.setSubmenu_(plugin_menu)
-        menu.addItem_(plugin_root)
-
-        menu.addItem_(NSMenuItem.separatorItem())
-
         # ログイン時に自動起動
         is_login_item = self.isLoginItem()
         login_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
@@ -967,7 +911,7 @@ end tell
 
         # バージョン表示
         version_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-            "ver 1.1.0",
+            "ver 1.2.0",
             None,
             ""
         )
@@ -986,11 +930,6 @@ end tell
         menu.addItem_(quit_item)
 
         self.status_item.setMenu_(menu)
-
-    def openPluginFolder_(self, sender):
-        """プラグインフォルダをFinderで開く"""
-        os.makedirs(PLUGIN_DIR, exist_ok=True)
-        subprocess.run(['open', PLUGIN_DIR])
 
     def updateStatusBarIcon_(self, is_muted):
         """メニューバーアイコンを更新"""
@@ -1015,14 +954,13 @@ end tell
 
     def startMonitoring(self):
         """監視を開始"""
-        self.plugin_manager.load()
-        atexit.register(self.plugin_manager.stop)
-        # SIGTERM/SIGINT でもプラグインの復元処理を通す。
+        # 終了時は停止通知を投げて、購読アプリが後始末できるようにする。
         # NSRunLoop 内では sys.exit(SystemExit) が PyObjC のコールバック境界で
-        # 握り潰されるため、明示的に stop してから os._exit で終える
+        # 握り潰されるため、SIGTERM/SIGINT は明示的に通知してから os._exit で終える
+        atexit.register(self.broadcaster.post_stopped)
         def cleanup_and_exit(*_):
             try:
-                self.plugin_manager.stop()
+                self.broadcaster.post_stopped()
             except Exception:
                 pass
             os._exit(0)

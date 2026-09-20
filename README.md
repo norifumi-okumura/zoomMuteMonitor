@@ -19,27 +19,25 @@ Zoomのマイクミュート状態を画面上にリアルタイム表示するm
 - 透過ウィンドウで常に最前面に表示
 - ドラッグで位置を自由に移動可能
 - 右クリックメニューで各種設定が可能
-- 🔌 プラグインで出力先を拡張可能（v1.1.0〜）。マイクに加えてビデオのON/OFF状態も配信
+- 📡 マイク・ビデオの状態を他アプリへ通知配信（v1.2.0〜）
 
-# プラグイン（v1.1.0〜）
+# 状態配信（v1.2.0〜）
 
-状態の出力先を外部プラグインで追加できます。画面表示は本体（マイクのみ）、
-それ以外の出力（キーボードLED等）はプラグインが担当します。
+マイクとビデオの状態を `NSDistributedNotificationCenter` で配信します。
+他のアプリはこの通知を購読するだけで Zoom の状態を利用できます
+（画面表示は本体のマイクアイコンのみ。外部の出力は購読側アプリが担当）。
 
-- 置き場所: `~/Library/Application Support/ZoomMuteMonitor/plugins/*.py`
-  （メニューバーアイコン → プラグイン → 「プラグインフォルダを開く」）
-- 規約: モジュールに `create_plugin()` を定義し、次の任意メソッドを持つオブジェクトを返す
+| 通知名 | タイミング | userInfo |
+|---|---|---|
+| `com.zoommutemonitor.state` | 毎ポーリング（既定200ms） | `{"mic": "muted"\|"live"\|"unknown", "video": "on"\|"off"\|"unknown"}` |
+| `com.zoommutemonitor.stopped` | 本体終了時 | なし |
 
-| メソッド/属性 | 役割 |
-|---|---|
-| `name` | 表示名（省略時はファイル名） |
-| `start(ctx)` | 起動時。`ctx = {"config_dir": 設定ディレクトリ}` |
-| `on_state(state)` | 毎ポーリング。`state = {"mic_muted": bool\|None, "video_on": bool\|None}` |
-| `stop()` | 終了時（復元処理など）。メニューの「終了」や SIGTERM で呼ばれる |
+購読側の注意:
 
-- プラグインの例外は本体に波及しない（メニューのプラグイン一覧に ⚠ 表示）
-- 実装例: [side-keyboard の LEDプラグイン](https://github.com/piggest/side-keyboard)
-  （SIDE-KEYBOARD のキーLEDにマイク=赤/緑、ビデオ=青/赤を表示）
+- 本体が異常終了すると停止通知は来ない。**数秒の通知途絶で「本体消失」とみなして**
+  表示の後始末をすること
+- 実装例: [side-keyboard の ZoomStateLed](https://github.com/piggest/side-keyboard)
+  （SIDE-KEYBOARD のキーLEDにマイク=赤/緑、ビデオ=青/赤を表示する購読デーモン）
 
 # 必要要件
 

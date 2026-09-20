@@ -46,8 +46,8 @@ OPTIONS = {
         'CFBundleName': 'ZoomMuteMonitor',
         'CFBundleDisplayName': 'ZoomMuteMonitor',
         'CFBundleIdentifier': 'com.zoommutemonitor.app',
-        'CFBundleVersion': '1.1.0',
-        'CFBundleShortVersionString': '1.1.0',
+        'CFBundleVersion': '1.2.0',
+        'CFBundleShortVersionString': '1.2.0',
         'LSUIElement': True,  # Dockに表示しない
         'NSHighResolutionCapable': True,
         'NSAppleEventsUsageDescription': 'ZoomMuteMonitorはZoomのミュート状態を監視するために、System Eventsへのアクセスが必要です。',
